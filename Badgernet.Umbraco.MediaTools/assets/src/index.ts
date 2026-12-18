@@ -22,19 +22,10 @@ export const onInit: UmbEntryPointOnInit = (_host, extensionRegistry) => {
     _host.consumeContext(UMB_AUTH_CONTEXT, (_authContext) => {
 		if (!_authContext) return;
 
-		const config = _authContext.getOpenApiConfiguration();
-
-		client.setConfig({
-			auth: config.token,
-			baseUrl: config.base,
-			credentials: config.credentials,
-		});
-
-		client.interceptors.request.use(async (request, _options) => {
-			const token = await _authContext.getLatestToken();
-			request.headers.set('Authorization', `Bearer ${token}`);
-			return request;
-		});
+		// Sets baseUrl and credentials (the backoffice auth cookie) and Umbraco's default
+		// interceptors. Replaces a manual Bearer header from getLatestToken(), which
+		// Umbraco 19 removed (cookie auth only); configureClient exists since 17.3.
+		_authContext.configureClient(client);
 		
 	});
 };
