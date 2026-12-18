@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Badgernet.Umbraco.MediaTools.Helpers;
 using Badgernet.Umbraco.MediaTools.Models;
@@ -20,8 +21,15 @@ using Size = SixLabors.ImageSharp.Size;
 namespace Badgernet.Umbraco.MediaTools.Handlers;
 
 
-public class MediaToolsUploadHandler : INotificationAsyncHandler<MediaSavedNotification>
+public class MediaToolsUploadHandler :
+    INotificationAsyncHandler<MediaSavingNotification>,
+    INotificationAsyncHandler<MediaSavedNotification>
     {
+        private const string ReplacedFilesStateKey = "Badgernet.MediaTools.ReplacedFiles";
+
+        // Media this handler is re-saving after processing, so that save isn't taken for a replaced file
+        private static readonly ConcurrentDictionary<Guid, byte> OwnSaves = new();
+
         private const int MAX_WIDTH = 10000;
         private const int MIN_WIDTH = 1;
         private const int MAX_HEIGHT = 10000;
@@ -58,8 +66,35 @@ public class MediaToolsUploadHandler : INotificationAsyncHandler<MediaSavedNotif
             _backOfficeSecurity = backOfficeSecurity ?? throw new ArgumentNullException(nameof(backOfficeSecurity));
         }
 
+        /// <summary>
+        /// Marks existing media whose file was replaced (cleared and re-uploaded), so the saved
+        /// handler processes it like a new upload. Crop or focal point edits keep the same file and aren't marked.
+        /// </summary>
+        public Task HandleAsync(MediaSavingNotification notification, CancellationToken cancellationToken)
+        {
+            var replaced = new HashSet<Guid>();
+            foreach (var media in notification.SavedEntities)
+            {
+                if (!media.HasIdentity || OwnSaves.ContainsKey(media.Key)) continue;
+                if (!media.Properties.TryGetValue("umbracoFile", out var file) || file?.IsDirty() != true) continue;
+
+                var stored = _mediaHelper.GetMediaById(media.Id);
+                if (stored != null && !string.Equals(_mediaHelper.GetRelativePath(stored),
+                        _mediaHelper.GetRelativePath(media), StringComparison.OrdinalIgnoreCase))
+                {
+                    replaced.Add(media.Key);
+                }
+            }
+
+            if (replaced.Count > 0) notification.State[ReplacedFilesStateKey] = replaced;
+            return Task.CompletedTask;
+        }
+
         public async Task HandleAsync(MediaSavedNotification notification, CancellationToken cancellationToken)
         {
+            var replacedFiles = notification.State.TryGetValue(ReplacedFilesStateKey, out var state) && state is HashSet<Guid> keys
+                ? keys
+                : [];
 
             //Try to get the current backoffice user, bail if none found
             var user = _backOfficeSecurity.BackOfficeSecurity?.CurrentUser;
@@ -90,9 +125,9 @@ public class MediaToolsUploadHandler : INotificationAsyncHandler<MediaSavedNotif
                 if (string.IsNullOrEmpty(media.ContentType.Alias) ||
                     !media.ContentType.Alias.Equals("image", StringComparison.CurrentCultureIgnoreCase)) return;
 
-                //Skip any not-new images
+                //Skip images that are neither new nor had their file replaced
                 IRememberBeingDirty dirty = media;
-                if(!dirty.WasPropertyDirty("Id")) return;
+                if(!dirty.WasPropertyDirty("Id") && !replacedFiles.Contains(media.Key)) return;
 
 
                 var originalPath = _mediaHelper.GetRelativePath(media);
@@ -259,10 +294,18 @@ public class MediaToolsUploadHandler : INotificationAsyncHandler<MediaSavedNotif
                     _mediaHelper.SetUmbExtension(media, newExtension);
                     _mediaHelper.SetUmbResolution(media, newResolution);
                     
-                    //Saving modified media entity to the database 
-                    using var scope = _scopeProvider.CreateCoreScope(autoComplete:true);
-                    _mediaHelper.SaveMedia(media);
-                    scope.Complete();
+                    //Saving modified media entity to the database
+                    OwnSaves.TryAdd(media.Key, 0);
+                    try
+                    {
+                        using var scope = _scopeProvider.CreateCoreScope(autoComplete:true);
+                        _mediaHelper.SaveMedia(media);
+                        scope.Complete();
+                    }
+                    finally
+                    {
+                        OwnSaves.TryRemove(media.Key, out _);
+                    }
                 }
 
                 //Deleting original files
