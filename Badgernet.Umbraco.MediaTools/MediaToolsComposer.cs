@@ -59,6 +59,7 @@ public class MediaToolsComposer : IComposer
 
         });
 
+        builder.AddNotificationAsyncHandler<MediaSavingNotification, MediaToolsUploadHandler>();
         builder.AddNotificationAsyncHandler<MediaSavedNotification, MediaToolsUploadHandler>();
         
 
